@@ -1,0 +1,179 @@
+# A card terminal paid in Nano (XNO), confirmed on the operator's own Nano
+# account. The flow is built from gears only: nothing in the engine knows Nano.
+#
+#   terminal --> terminals --> decode-8583 --> confirm --> encode-8583 --> terminals --> terminal
+#                                                 |
+#                                                 '-- HTTP JSON-RPC --> the operator's Nano node
+#
+# 1. codec_iso8583 decodes the 0200, as in billpay_rtp.
+# 2. confirm (a bento gear) prices the sale in raw, asks the operator's Nano node
+#    with its http processor whether that amount is waiting on the operator's
+#    account, and
+# 3. answers the 0200 with a 0210: 00 when the payment is there, 05 when it is
+#    not, 91 when the node cannot be asked.
+#
+# The quote is the operator's input, not the scenario's: NANO_MICRO_XNO_PER_MINOR
+# says how many micro-XNO (10^-6 XNO) one minor unit of the card currency is
+# worth, for example 1250 for 0.00125 XNO per US cent. 1 XNO is 10^30 raw, so one
+# micro-XNO is 10^24 raw. The price of a sale is
+#
+#   raw = txn_amount (minor units) * NANO_MICRO_XNO_PER_MINOR * 10^24 + STAN
+#
+# The STAN in the last raw digits makes each sale's amount unique, so two sales
+# of the same price cannot be confirmed by one payment. The customer pays exactly
+# that raw amount (the terminal shows it, for instance as a nano: URI). Nano has
+# no transaction fee, so the amount that arrives is the amount that was sent.
+#
+# The node is asked with `receivable`: the send blocks addressed to the account
+# that the operator has not received yet, at or above a threshold, with their
+# amounts. The sale is paid when one of them is exactly the price. If the
+# operator's wallet receives incoming blocks on its own, ask `account_history`
+# for receive blocks instead.
+#
+# rack-node plays the Nano node for this example: it answers `receivable` from a
+# fixed set of blocks. In production, point NANO_RPC_URL at the operator's own
+# node, or at a public RPC node the operator trusts.
+
+meta:
+  name: "nano_settlement"
+  version: "1.0.0"
+
+racks:
+  - name: "rack-switch"
+    labels:
+      role: "the terminal acquirer"
+  - name: "rack-node"
+    labels:
+      role: "a simulated Nano node; in production, the operator's node"
+
+gears:
+  # ─────────────── rack-switch: the acquirer ───────────────
+  - name: "terminals"
+    type: "io_iso8583"
+    deploy: "rack-switch"
+    labels:
+      name: "Payment terminals"
+      played_by: "iso8583-tool"
+    config:
+      mode: "server"
+      bind: ":8584"
+      frame_length_size: 2
+      frame_length_endian: "big"
+      encoding: "ascii"
+
+  - name: "decode-8583"
+    type: "codec_iso8583"
+    deploy: "rack-switch"
+    config:
+      spec_path: "iso8583-v87-ascii:v3.1.1"
+      direction: "decode"
+      on_error: "reject"
+
+  - name: "confirm"
+    type: "bento"
+    deploy: "rack-switch"
+    config:
+      ports:
+        inputs: ["in"]
+        outputs: ["out"]
+      bento:
+        pipeline:
+          processors:
+            # The price of this sale in raw, kept as a string: raw amounts
+            # exceed 64 bits, micro-XNO do not.
+            - mapping: |
+                let micro = this.txn_amount.number().int64() * env("NANO_MICRO_XNO_PER_MINOR").or("1250").number().int64()
+                meta nano_raw = "%d%024d".format($micro, this.stan.number().int64())
+            - try:
+                - branch:
+                    request_map: |
+                      root = {
+                        "action": "receivable",
+                        "account": env("NANO_ACCOUNT").or("nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"),
+                        "count": "64",
+                        "threshold": meta("nano_raw"),
+                        "source": "true"
+                      }
+                    processors:
+                      - http:
+                          url: '${NANO_RPC_URL:http://127.0.0.1:7076}'
+                          verb: POST
+                          headers:
+                            Content-Type: application/json
+                          timeout: 2s
+                          retries: 0
+                    # `blocks` maps block hash to {amount, source}. A node with
+                    # nothing to report sends "" instead of an empty object.
+                    result_map: |
+                      let blocks = if this.blocks.type() == "object" { this.blocks } else { {} }
+                      let paid = $blocks.filter(kv -> kv.value.amount == meta("nano_raw")).keys()
+                      meta nano_block = if $paid.length() > 0 { $paid.index(0) } else { "" }
+                      meta nano_asked = "yes"
+            - mapping: |
+                root = this
+                root.mti = "0210"
+                # codec_iso8583 takes the MTI from this metadata key.
+                meta "iso8583.mti" = "0210"
+                let block = meta("nano_block").or("")
+                root.resp_code = if meta("nano_asked").or("") != "yes" {
+                    "91"   # the node did not answer: issuer or switch inoperative
+                  } else if $block != "" {
+                    "00"   # the exact amount is waiting on the operator's account
+                  } else {
+                    "05"   # no such payment: do not honour
+                  }
+                # The start of the block hash is the approval code; the whole
+                # hash is in the operator's account history.
+                root.auth_code = if $block != "" { $block.slice(0, 6) } else { deleted() }
+
+  - name: "encode-8583"
+    type: "codec_iso8583"
+    deploy: "rack-switch"
+    config:
+      spec_path: "iso8583-v87-ascii:v3.1.1"
+      direction: "encode"
+      on_error: "reject"
+
+  # ─────────────── rack-node: the simulated Nano node ───────────────
+  - name: "node"
+    type: "bento"
+    deploy: "rack-node"
+    config:
+      bento:
+        input:
+          http_server:
+            address: "127.0.0.1:7076"
+            path: /
+            allowed_verbs: [POST]
+        pipeline:
+          processors:
+            # Two payments are waiting on the account: the price of a 42.50
+            # sale with STAN 000201 (5312500 micro-XNO at the default quote,
+            # then the STAN), and a 10.00 sale with STAN 000203 paid 1 raw
+            # short. Only `receivable` is answered, in the node's reply shape.
+            - mapping: |
+                let waiting = {
+                  "3B5F0D8E6A7C4B2E9D1F0A6C5E4B3D2C1A0F9E8D7C6B5A4F3E2D1C0B9A8F7E6D": {
+                    "amount": "5312500000000000000000000000201",
+                    "source": "nano_1111111111111111111111111111111111111111111111111111hifc8npp"
+                  },
+                  "9E8D7C6B5A4F3E2D1C0B9A8F7E6D5C4B3A2F1E0D9C8B7A6F5E4D3C2B1A0F9E8D": {
+                    "amount": "1250000000000000000000000000202",
+                    "source": "nano_1111111111111111111111111111111111111111111111111111hifc8npp"
+                  }
+                }
+                let found = $waiting.filter(kv -> kv.value.amount.number() >= this.threshold.or("0").number())
+                root = if this.action != "receivable" {
+                  {"error": "Unknown command"}
+                } else if $found.keys().length() == 0 {
+                  {"blocks": ""}
+                } else {
+                  {"blocks": $found}
+                }
+            - sync_response: {}
+
+wires:
+  - { from: "terminals.out",   to: "decode-8583.in" }
+  - { from: "decode-8583.out", to: "confirm.in" }
+  - { from: "confirm.out",     to: "encode-8583.in" }
+  - { from: "encode-8583.out", to: "terminals.in" }
